@@ -40,23 +40,61 @@ describe('Edit Text Vietnamese and number font fidelity', () => {
     localFonts = mod.PdfEngine.localFonts;
     fallbackFonts = mod.PdfEngine.fallbackFonts;
 
-    sansRegular = new Uint8Array(
-      await readFile('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
+    async function loadFirstAvailableFont(
+      candidates: Array<string | URL>,
+      fallback?: Uint8Array
+    ): Promise<Uint8Array> {
+      for (const candidate of candidates) {
+        try {
+          return new Uint8Array(await readFile(candidate));
+        } catch {
+          // Try next candidate path
+        }
+      }
+      if (fallback) return fallback;
+      throw new Error(`No test font found in: ${candidates.join(', ')}`);
+    }
+
+    sansRegular = await loadFirstAvailableFont([
+      '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+      new URL(
+        '../../public/pdfjs-viewer/standard_fonts/LiberationSans-Regular.ttf',
+        import.meta.url
+      ),
+    ]);
+    sansBold = await loadFirstAvailableFont(
+      [
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf',
+        new URL(
+          '../../public/pdfjs-viewer/standard_fonts/LiberationSans-Bold.ttf',
+          import.meta.url
+        ),
+      ],
+      sansRegular
     );
-    sansBold = new Uint8Array(
-      await readFile('/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf')
+    sansItalic = await loadFirstAvailableFont(
+      [
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans-Oblique.ttf',
+        '/usr/share/fonts/truetype/freefont/FreeSansOblique.ttf',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf',
+        new URL(
+          '../../public/pdfjs-viewer/standard_fonts/LiberationSans-Italic.ttf',
+          import.meta.url
+        ),
+      ],
+      sansRegular
     );
-    sansItalic = new Uint8Array(
-      await readFile('/usr/share/fonts/truetype/freefont/FreeSansOblique.ttf')
+    serifRegular = await loadFirstAvailableFont(
+      ['/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf'],
+      sansRegular
     );
-    serifRegular = new Uint8Array(
-      await readFile('/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf')
+    serifBold = await loadFirstAvailableFont(
+      ['/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf'],
+      sansBold
     );
-    serifBold = new Uint8Array(
-      await readFile('/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf')
-    );
-    monoRegular = new Uint8Array(
-      await readFile('/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf')
+    monoRegular = await loadFirstAvailableFont(
+      ['/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf'],
+      sansRegular
     );
   });
 
