@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
-import { canvasRectToPdfBounds, clampCanvasRect, normalizeRotationDegrees, parseExactDecimal, rasterRegionScaleFactor, rectsIntersect, roundToTwoDecimals } from '../js/logic/pdf-region-geometry';
+import { canvasRectToPdfBounds, clampCanvasRect, normalizeRotationDegrees, parseExactDecimal, rasterRegionScaleFactor, rectsIntersect, roundToTwoDecimals, sortPageLayers } from '../js/logic/pdf-region-geometry';
 
 describe('PDF region geometry',()=>{
  it('rounds both selection edges before calculating the final dimensions',()=>{
@@ -47,6 +47,16 @@ describe('PDF region geometry',()=>{
   expect(normalizeRotationDegrees(120.35+90)).toBe(-149.65);
   expect(normalizeRotationDegrees(90+90)).toBe(180);
   expect(normalizeRotationDegrees(-90-90)).toBe(-180);
+ });
+ it('orders committed covers and applied stamps chronologically beneath floating stamps',()=>{
+  const covers=[{id:'c1',order:1},{id:'c2',order:4}];
+  const stamps=[
+   {id:'s-float-old',order:2,applied:false},
+   {id:'s-applied',order:3,applied:true},
+   {id:'s-float-new',order:5,applied:false},
+  ];
+  const ordered=sortPageLayers(covers,stamps).map(entry=>entry.item.id);
+  expect(ordered).toEqual(['c1','s-applied','c2','s-float-old','s-float-new']);
  });
  it('embeds a selected page area as a PDF Form XObject instead of a screenshot',async()=>{
   const sourceDoc=await PDFDocument.create();

@@ -1,7 +1,7 @@
 import * as pdfjs from 'pdfjs-dist';
 import { PDFDocument, degrees, rgb } from 'pdf-lib';
-import { canvasRectToPdfBounds, clampCanvasRect, normalizeRotationDegrees, parseExactDecimal, pointInRotatedRect, rasterRegionScaleFactor, rectsIntersect, roundToTwoDecimals, type PdfBounds } from './pdf-region-geometry';
-import { estimateStampBackgrounds, matchRegionColors, sampleSurroundingBackgrounds, type RgbColor } from './pdf-region-color-match';
+import { canvasRectToPdfBounds, clampCanvasRect, normalizeRotationDegrees, parseExactDecimal, pointInRotatedRect, rasterRegionScaleFactor, rectsIntersect, roundToTwoDecimals, sortPageLayers, type PdfBounds } from './pdf-region-geometry';
+import { estimateStampBoundaryField, matchRegionColors, sampleSurroundingBoundaryField, type RgbColor } from './pdf-region-color-match';
 import '../utils/setup-pdf-worker.js';
 
 type Box = { x:number;y:number;w:number;h:number };
@@ -9,14 +9,14 @@ type Stamp = {
  id:number;page:number;data:string;matchedData?:string;x:number;y:number;w:number;h:number;
  baseW:number;baseH:number;opacity:number;rotation:number;strength:number;
  kind:'vector'|'raster';sourcePage:number;sourceBounds:PdfBounds;
- sourceRotation:number;sourceBytes?:Uint8Array;
+ sourceRotation:number;sourceBytes?:Uint8Array;applied?:boolean;order:number;
 };
 type ClipboardRegion = {
  data:string;w:number;h:number;sourcePage:number;source:Box;
  kind:'vector'|'raster';sourceBounds:PdfBounds;sourceRotation:number;
  sourceBytes?:Uint8Array;
 };
-type Cover = {page:number;box:Box;color?:RgbColor};
+type Cover = {page:number;box:Box;color?:RgbColor;order:number};
 const el = (id:string) => document.getElementById(id)!;
 const canvas=el('canvas') as HTMLCanvasElement;
 const ctx=canvas.getContext('2d')!;
@@ -61,11 +61,17 @@ async function applyStrength(data:string,strength:number):Promise<string>{
 
 const undoStack:Array<{stamps:Stamp[];covers:Cover[];raw?:Uint8Array;page?:number}>=[]; 
 const say=(message:string)=>{el('status').textContent=message};
-const snapshot=(withPages=false)=>{undoStack.push({stamps:stamps.map(s=>({...s})),covers:covers.map(c=>({page:c.page,box:{...c.box},...(c.color?{color:[c.color[0],c.color[1],c.color[2]] as const}:{})})),...(withPages&&raw?{raw:raw.slice(),page}:{})});if(undoStack.length>50)undoStack.shift()};
+const snapshot=(withPages=false)=>{undoStack.push({stamps:stamps.map(s=>({...s})),covers:covers.map(c=>({page:c.page,box:{...c.box},order:c.order,...(c.color?{color:[c.color[0],c.color[1],c.color[2]] as const}:{})})),...(withPages&&raw?{raw:raw.slice(),page}:{})});if(undoStack.length>50)undoStack.shift()};
 const cursor=(e:PointerEvent)=>{const r=canvas.getBoundingClientRect();return {x:(e.clientX-r.left)*canvas.width/r.width,y:(e.clientY-r.top)*canvas.height/r.height}};
 const norm=(a:{x:number;y:number},b:{x:number;y:number}):Box=>({x:Math.min(a.x,b.x),y:Math.min(a.y,b.y),w:Math.abs(a.x-b.x),h:Math.abs(a.y-b.y)});
-const getActive=()=>stamps.find(s=>s.id===active);
-const findTopStampAt=(p:{x:number;y:number})=>[...stamps].reverse().find(s=>s.page===page&&pointInRotatedRect(p,s,s.rotation));
+const getActive=()=>stamps.find(s=>s.id===active&&!s.applied);
+const findTopStampAt=(p:{x:number;y:number})=>[...stamps].reverse().find(s=>s.page===page&&!s.applied&&pointInRotatedRect(p,s,s.rotation));
+const getPageLayers=(pageIndex:number)=>sortPageLayers(covers.filter(c=>c.page===pageIndex),stamps.filter(s=>s.page===pageIndex));
+function updateSelectionActions(){
+ const hasActive=Boolean(getActive());
+ (el('apply') as HTMLButtonElement).disabled=!hasActive;
+ (el('remove') as HTMLButtonElement).disabled=!hasActive;
+}
 function setBrushMode(next:boolean){
  brushMode=next;
  if(!next)brushHoverId=null;
@@ -75,11 +81,31 @@ function setBrushMode(next:boolean){
  canvas.classList.toggle('brush-mode',next);
 }
 async function loadImage(data:string){let img=images.get(data);if(img)return img;img=new Image();img.src=data;await img.decode();images.set(data,img);return img}
+async function drawStampOnContext(targetCtx:CanvasRenderingContext2D,s:Stamp){
+ const preview=stampUsesRaster(s)?await applyStrength(stampSourceData(s),s.strength):s.data;
+ const img=await loadImage(preview);
+ targetCtx.save();
+ targetCtx.translate(s.x+s.w/2,s.y+s.h/2);
+ targetCtx.rotate(s.rotation*Math.PI/180);
+ targetCtx.globalAlpha=s.opacity;
+ targetCtx.drawImage(img,-s.w/2,-s.h/2,s.w,s.h);
+ targetCtx.restore();
+}
 async function draw(){
  if(!base)return;
  ctx.clearRect(0,0,canvas.width,canvas.height);ctx.drawImage(base,0,0);
- for(const c of covers.filter(c=>c.page===page)){ctx.fillStyle=coverFillStyle(c);ctx.fillRect(c.box.x,c.box.y,c.box.w,c.box.h)}
- for(const s of stamps.filter(s=>s.page===page)){const preview=stampUsesRaster(s)?await applyStrength(stampSourceData(s),s.strength):s.data;const img=await loadImage(preview);ctx.save();ctx.translate(s.x+s.w/2,s.y+s.h/2);ctx.rotate(s.rotation*Math.PI/180);ctx.globalAlpha=s.opacity;ctx.drawImage(img,-s.w/2,-s.h/2,s.w,s.h);ctx.restore();if(s.id===active||(brushMode&&s.id===brushHoverId)){ctx.save();ctx.translate(s.x+s.w/2,s.y+s.h/2);ctx.rotate(s.rotation*Math.PI/180);ctx.strokeStyle=brushMode&&s.id===brushHoverId?'#0f766e':'#236bff';ctx.lineWidth=2;ctx.setLineDash([7,4]);ctx.strokeRect(-s.w/2,-s.h/2,s.w,s.h);ctx.restore()}}
+ for(const layer of getPageLayers(page)){
+  if(layer.type==='cover'){
+   const c=layer.item;
+   ctx.fillStyle=coverFillStyle(c);ctx.fillRect(c.box.x,c.box.y,c.box.w,c.box.h);
+  }else{
+   const s=layer.item;
+   await drawStampOnContext(ctx,s);
+   if(!s.applied&&(s.id===active||(brushMode&&s.id===brushHoverId))){
+    ctx.save();ctx.translate(s.x+s.w/2,s.y+s.h/2);ctx.rotate(s.rotation*Math.PI/180);ctx.strokeStyle=brushMode&&s.id===brushHoverId?'#0f766e':'#236bff';ctx.lineWidth=2;ctx.setLineDash([7,4]);ctx.strokeRect(-s.w/2,-s.h/2,s.w,s.h);ctx.restore();
+   }
+  }
+ }
  if(selection){ctx.strokeStyle='#2563eb';ctx.lineWidth=2;ctx.setLineDash([7,4]);ctx.strokeRect(selection.x,selection.y,selection.w,selection.h);ctx.setLineDash([])}
 }
 async function renderUnderlyingPagePixels(excludeStampId?:number,excludeCover?:Cover):Promise<ImageData|null>{
@@ -89,21 +115,15 @@ async function renderUnderlyingPagePixels(excludeStampId?:number,excludeCover?:C
  const offCtx=off.getContext('2d');
  if(!offCtx)return null;
  offCtx.drawImage(base,0,0);
- for(const c of covers.filter(c=>c.page===page&&c!==excludeCover)){
-  offCtx.fillStyle=coverFillStyle(c);
-  offCtx.fillRect(c.box.x,c.box.y,c.box.w,c.box.h);
- }
- if(excludeStampId!==undefined){
-  for(const s of stamps.filter(s=>s.page===page)){
-   if(s.id===excludeStampId)break;
-   const preview=stampUsesRaster(s)?await applyStrength(stampSourceData(s),s.strength):s.data;
-   const img=await loadImage(preview);
-   offCtx.save();
-   offCtx.translate(s.x+s.w/2,s.y+s.h/2);
-   offCtx.rotate(s.rotation*Math.PI/180);
-   offCtx.globalAlpha=s.opacity;
-   offCtx.drawImage(img,-s.w/2,-s.h/2,s.w,s.h);
-   offCtx.restore();
+ for(const layer of getPageLayers(page)){
+  if(excludeStampId!==undefined&&layer.type==='stamp'&&layer.item.id===excludeStampId)break;
+  if(excludeCover&&layer.type==='cover'&&layer.item===excludeCover)break;
+  if(layer.type==='cover'){
+   const c=layer.item;
+   offCtx.fillStyle=coverFillStyle(c);
+   offCtx.fillRect(c.box.x,c.box.y,c.box.w,c.box.h);
+  }else{
+   await drawStampOnContext(offCtx,layer.item);
   }
  }
  return offCtx.getImageData(0,0,off.width,off.height);
@@ -121,14 +141,14 @@ async function matchStampColor(target:Stamp){
   if(!offCtx){say('Không thể xử lý màu vùng dán.');return}
   offCtx.drawImage(img,0,0);
   const stampPixels=offCtx.getImageData(0,0,off.width,off.height);
-  const srcEdges=estimateStampBackgrounds(stampPixels);
-  const dstEdges=sampleSurroundingBackgrounds(
+  const srcField=estimateStampBoundaryField(stampPixels);
+  const dstField=sampleSurroundingBoundaryField(
    pagePixels,
    {x:target.x,y:target.y,w:target.w,h:target.h,rotation:target.rotation},
-   srcEdges.global
+   srcField.global
   );
-  if(!dstEdges){say('Không đủ vùng nền xung quanh để làm đều màu.');return}
-  const matchedPixels=matchRegionColors(stampPixels,dstEdges,srcEdges);
+  if(!dstField){say('Không đủ vùng nền xung quanh để làm đều màu.');return}
+  const matchedPixels=matchRegionColors(stampPixels,dstField,srcField);
   const outputImage=offCtx.createImageData(off.width,off.height);
   outputImage.data.set(matchedPixels);
   offCtx.putImageData(outputImage,0,0);
@@ -139,7 +159,7 @@ async function matchStampColor(target:Stamp){
   selection=null;
   sync();
   await draw();
-  say('Đã làm đều màu vùng dán theo nền xung quanh.');
+  say('Đã làm đều màu vùng dán khớp với màu nền và độ đậm xung quanh.');
  }catch(error){
   say('Không thể làm đều màu vùng dán: '+String(error));
  }finally{
@@ -152,13 +172,13 @@ async function matchCoverColor(target:Cover){
  try{
   const pagePixels=await renderUnderlyingPagePixels(undefined,target);
   if(!pagePixels){say('Không thể lấy mẫu nền trang PDF.');return}
-  const dstEdges=sampleSurroundingBackgrounds(pagePixels,target.box,target.color??[255,255,255]);
-  if(!dstEdges){say('Không đủ vùng nền xung quanh để làm đều màu.');return}
+  const dstField=sampleSurroundingBoundaryField(pagePixels,target.box,target.color??[255,255,255]);
+  if(!dstField){say('Không đủ vùng nền xung quanh để làm đều màu.');return}
   snapshot();
   target.color=[
-   Math.round(dstEdges.global[0]),
-   Math.round(dstEdges.global[1]),
-   Math.round(dstEdges.global[2]),
+   Math.round(dstField.global[0]),
+   Math.round(dstField.global[1]),
+   Math.round(dstField.global[2]),
   ];
   await draw();
   say('Đã làm đều màu vùng cắt theo nền xung quanh.');
@@ -175,7 +195,7 @@ async function render(){
  canvas.width=Math.round(viewport.width);canvas.height=Math.round(viewport.height);
  const off=document.createElement('canvas');off.width=canvas.width;off.height=canvas.height;
  await pg.render({canvas:off,canvasContext:off.getContext('2d')!,viewport}).promise;
- base=off;selection=null;active=null;brushHoverId=null;applyZoom();el('page').textContent='Trang '+(page+1)+'/'+pdf.numPages;
+ base=off;selection=null;active=null;brushHoverId=null;updateSelectionActions();applyZoom();el('page').textContent='Trang '+(page+1)+'/'+pdf.numPages;
  (el('prev') as HTMLButtonElement).disabled=page===0;(el('next') as HTMLButtonElement).disabled=page===pdf.numPages-1;await draw();
 }
 el('file').addEventListener('change',async()=>{const f=(el('file') as HTMLInputElement).files?.[0];if(!f)return;try{setBrushMode(false);raw=new Uint8Array(await f.arrayBuffer());pdf=await pdfjs.getDocument({data:raw.slice()}).promise;page=0;stamps=[];covers=[];clip=null;active=null;undoStack.length=0;await render();say('Đã mở '+f.name)}catch(e){say('Không thể đọc PDF: '+String(e))}});
@@ -235,7 +255,7 @@ el('zoom-out').onclick=()=>setZoom(zoom-0.25);
 el('zoom-fit').onclick=()=>{const sheet=canvas.closest('.sheet') as HTMLElement|null;if(!sheet||!canvas.width)return;const available=Math.max(1,sheet.clientWidth-40);setZoom(Math.min(1,available/canvas.width))};
 el('prev').onclick=()=>{if(page>0){page--;void render()}};
 el('next').onclick=()=>{if(pdf&&page<pdf.numPages-1){page++;void render()}};
-el('select').onclick=()=>{setBrushMode(false);active=null;selection=null;void draw();say('Kéo chuột để chọn vùng')};
+el('select').onclick=()=>{setBrushMode(false);active=null;selection=null;updateSelectionActions();void draw();say('Kéo chuột để chọn vùng')};
 el('brush').onclick=()=>{
  if(!pdf){say('Hãy mở một tài liệu PDF trước.');return}
  const next=!brushMode;
@@ -255,6 +275,8 @@ canvas.addEventListener('pointerdown',e=>{
  if(brushMode){
   const hit=findTopStampAt(p);
   if(hit){void matchStampColor(hit);return}
+  const hitApplied=[...stamps].reverse().find(s=>s.page===page&&s.applied&&pointInRotatedRect(p,s,s.rotation));
+  if(hitApplied){say('Vùng dán này đã được áp dụng cố định vào trang PDF.');return}
   const hitCover=[...covers].reverse().find(c=>c.page===page&&pointInRotatedRect(p,c.box,0));
   if(hitCover){void matchCoverColor(hitCover);return}
   say('Hãy bấm trực tiếp vào một vùng đã dán để làm đều màu.');
@@ -262,7 +284,7 @@ canvas.addEventListener('pointerdown',e=>{
  }
  const hit=findTopStampAt(p);
  if(hit){active=hit.id;selection=null;dragging=true;start={x:p.x-hit.x,y:p.y-hit.y};snapshot();sync()}
- else{active=null;selecting=true;start=p;selection={x:p.x,y:p.y,w:0,h:0}}
+ else{active=null;selecting=true;start=p;selection={x:p.x,y:p.y,w:0,h:0};updateSelectionActions()}
  canvas.setPointerCapture(e.pointerId);void draw();
 });
 canvas.addEventListener('pointermove',e=>{
@@ -303,18 +325,13 @@ async function captureRasterRegion(sourcePage:pdfjs.PDFPageProxy,box:Box,sourceP
  }).promise;
  offCtx.save();
  offCtx.translate(-left,-top);offCtx.scale(factor,factor);
- for(const c of covers.filter(c=>c.page===sourcePageIndex)){
-  offCtx.fillStyle=coverFillStyle(c);offCtx.fillRect(c.box.x,c.box.y,c.box.w,c.box.h);
- }
- for(const stamp of stamps.filter(s=>s.page===sourcePageIndex)){
-  const preview=stampUsesRaster(stamp)?await applyStrength(stampSourceData(stamp),stamp.strength):stamp.data;
-  const img=await loadImage(preview);
-  offCtx.save();
-  offCtx.translate(stamp.x+stamp.w/2,stamp.y+stamp.h/2);
-  offCtx.rotate(stamp.rotation*Math.PI/180);
-  offCtx.globalAlpha=stamp.opacity;
-  offCtx.drawImage(img,-stamp.w/2,-stamp.h/2,stamp.w,stamp.h);
-  offCtx.restore();
+ for(const layer of getPageLayers(sourcePageIndex)){
+  if(layer.type==='cover'){
+   const c=layer.item;
+   offCtx.fillStyle=coverFillStyle(c);offCtx.fillRect(c.box.x,c.box.y,c.box.w,c.box.h);
+  }else{
+   await drawStampOnContext(offCtx,layer.item);
+  }
  }
  offCtx.restore();
  return off.toDataURL('image/png');
@@ -357,7 +374,7 @@ async function copy(cut:boolean){
  }finally{
   selection=keptSelection;active=keptActive;await draw();
  }
- if(cut){snapshot();covers.push({page,box:b});selection=null;await draw()}
+ if(cut){snapshot();covers.push({page,box:b,order:++serial});selection=null;await draw()}
  say(cut?'Đã cắt vùng (nội dung đã lưu vào clipboard).':kind==='vector'?'Đã sao chép vùng PDF dạng vector.':'Đã sao chép vùng có lớp phủ/annotation dưới dạng ảnh để giữ nguyên hiển thị.');
 }
 el('copy').onclick=()=>void copy(false);el('cut').onclick=()=>void copy(true);
@@ -373,13 +390,28 @@ el('paste').onclick=()=>{
      : Math.min(Math.max(0,source.x+margin),Math.max(0,canvas.width-clip.w)))
   : Math.max(0,(canvas.width-clip.w)/2);
  const pasteY=nearby?Math.max(0,Math.min(source.y,canvas.height-clip.h)):Math.max(0,(canvas.height-clip.h)/2);
- const s:Stamp={id:++serial,page,data:clip.data,x:pasteX,y:pasteY,w:clip.w,h:clip.h,baseW:clip.w,baseH:clip.h,opacity:1,rotation:0,strength:100,kind:clip.kind,sourcePage:clip.sourcePage,sourceBounds:{...clip.sourceBounds},sourceRotation:clip.sourceRotation,...(clip.sourceBytes?{sourceBytes:clip.sourceBytes}:{})};
+ const id=++serial;
+ const s:Stamp={id,order:id,applied:false,page,data:clip.data,x:pasteX,y:pasteY,w:clip.w,h:clip.h,baseW:clip.w,baseH:clip.h,opacity:1,rotation:0,strength:100,kind:clip.kind,sourcePage:clip.sourcePage,sourceBounds:{...clip.sourceBounds},sourceRotation:clip.sourceRotation,...(clip.sourceBytes?{sourceBytes:clip.sourceBytes}:{})};
  stamps.push(s);active=s.id;selection=null;sync();void draw();say(clip.kind==='vector'?'Đã dán vùng PDF vector; nội dung gốc được giữ lại.':'Đã dán vùng; vùng này dùng ảnh dự phòng để giữ nguyên hiển thị.');
 };
-el('remove').onclick=()=>{if(active===null)return;snapshot();stamps=stamps.filter(s=>s.id!==active);active=null;void draw()};
+el('apply').onclick=()=>{
+ setBrushMode(false);
+ const s=getActive();
+ if(!s){say('Hãy chọn một vùng dán trước khi áp dụng.');return}
+ snapshot();
+ s.applied=true;
+ s.order=++serial;
+ active=null;
+ brushHoverId=null;
+ updateSelectionActions();
+ void draw();
+ say('Đã áp dụng cố định vùng dán vào trang PDF (nhấn Ctrl+Z nếu muốn hoàn tác).');
+};
+el('remove').onclick=()=>{if(!getActive())return;snapshot();stamps=stamps.filter(s=>s.id!==active);active=null;updateSelectionActions();void draw()};
 const exactSize=el('size-exact') as HTMLInputElement;
 const exactRotation=el('rotation-exact') as HTMLInputElement;
 function sync(){
+ updateSelectionActions();
  const s=getActive();if(!s)return;
  (el('opacity') as HTMLInputElement).value=String(Math.round(s.opacity*100));
  (el('strength') as HTMLInputElement).disabled=!stampUsesRaster(s);
@@ -454,7 +486,7 @@ bindExactInput(exactRotation,'rotation',-180,180,'Nhập góc xoay từ -180.00�
  s.rotation=angle;
 });
 for(const [id,delta] of [['left',-90],['right',90]] as const)el(id).onclick=()=>{const s=getActive();if(!s)return;snapshot();s.rotation=normalizeRotationDegrees(s.rotation+delta);sync();void draw()};
-el('undo').onclick=async()=>{const last=undoStack.pop();if(!last)return;stamps=last.stamps;covers=last.covers;active=null;if(last.raw){raw=last.raw;pdf=await pdfjs.getDocument({data:raw.slice()}).promise;page=Math.min(last.page??0,pdf.numPages-1);await render()}else await draw();say('Đã hoàn tác.')};
+el('undo').onclick=async()=>{const last=undoStack.pop();if(!last)return;stamps=last.stamps;covers=last.covers;active=null;brushHoverId=null;updateSelectionActions();if(last.raw){raw=last.raw;pdf=await pdfjs.getDocument({data:raw.slice()}).promise;page=Math.min(last.page??0,pdf.numPages-1);await render()}else await draw();say('Đã hoàn tác.')};
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&brushMode){setBrushMode(false);void draw();say('Đã tắt chế độ cọ đều màu.');return}if(e.target instanceof HTMLInputElement||e.target instanceof HTMLTextAreaElement)return;if((e.ctrlKey||e.metaKey)&&['c','x','v','z'].includes(e.key.toLowerCase())){e.preventDefault();({c:()=>void copy(false),x:()=>void copy(true),v:()=>el('paste').click(),z:()=>el('undo').click()} as Record<string,()=>void>)[e.key.toLowerCase()]()}else if(e.key==='Delete')el('remove').click()});
 function rotatedOrigin(cx:number,cy:number,w:number,h:number,angle:number){
  const rad=angle*Math.PI/180,cos=Math.cos(rad),sin=Math.sin(rad);
@@ -474,12 +506,15 @@ el('save').onclick=async()=>{
    const sourcePage=await pdf.getPage(i+1);
    const viewport=sourcePage.getViewport({scale:1.5});
    const transform=viewport.transform;
-   for(const c of covers.filter(c=>c.page===i)){
-    const b=canvasRectToPdfBounds(c.box,transform);
-    const [cr,cg,cb]=c.color??[255,255,255];
-    outputPage.drawRectangle({x:b.left,y:b.bottom,width:b.right-b.left,height:b.top-b.bottom,color:rgb(cr/255,cg/255,cb/255)});
-   }
-   for(const s of stamps.filter(s=>s.page===i)){
+   for(const layer of getPageLayers(i)){
+    if(layer.type==='cover'){
+     const c=layer.item;
+     const b=canvasRectToPdfBounds(c.box,transform);
+     const [cr,cg,cb]=c.color??[255,255,255];
+     outputPage.drawRectangle({x:b.left,y:b.bottom,width:b.right-b.left,height:b.top-b.bottom,color:rgb(cr/255,cg/255,cb/255)});
+     continue;
+    }
+    const s=layer.item;
     const dest=canvasRectToPdfBounds({x:s.x,y:s.y,w:s.w,h:s.h},transform);
     const width=dest.right-dest.left,height=dest.top-dest.bottom;
     const cx=(dest.left+dest.right)/2,cy=(dest.bottom+dest.top)/2;

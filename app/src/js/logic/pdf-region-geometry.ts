@@ -81,4 +81,42 @@ export function normalizeRotationDegrees(angle:number):number {
   return rounded===-180&&angle>0?180:rounded;
 }
 
+export type OrderedPageLayer<C, S> =
+  | { type: 'cover'; item: C }
+  | { type: 'stamp'; item: S };
+
+/**
+ * Order page overlays so committed covers and applied stamps render in chronological
+ * order, while still-editable (floating) stamps always render above committed content.
+ */
+export function sortPageLayers<
+  C extends { order: number },
+  S extends { order: number; applied?: boolean }
+>(covers: readonly C[], stamps: readonly S[]): Array<OrderedPageLayer<C, S>> {
+  const committed: Array<
+    | { type: 'cover'; item: C; order: number }
+    | { type: 'stamp'; item: S; order: number }
+  > = [
+    ...covers.map((item) => ({ type: 'cover' as const, item, order: item.order })),
+    ...stamps
+      .filter((item) => Boolean(item.applied))
+      .map((item) => ({ type: 'stamp' as const, item, order: item.order })),
+  ];
+  committed.sort((a, b) => a.order - b.order);
+
+  const floating: Array<OrderedPageLayer<C, S>> = stamps
+    .filter((item) => !item.applied)
+    .map((item) => ({ type: 'stamp' as const, item }));
+
+  return [
+    ...committed.map((entry): OrderedPageLayer<C, S> =>
+      entry.type === 'cover'
+        ? { type: 'cover', item: entry.item }
+        : { type: 'stamp', item: entry.item }
+    ),
+    ...floating,
+  ];
+}
+
+
 
