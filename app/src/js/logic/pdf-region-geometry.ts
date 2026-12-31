@@ -42,3 +42,43 @@ export function rasterRegionScaleFactor(rect:CanvasRect,maxSide=8192,maxPixels=1
   if(width>maxSide||height>maxSide||width*height>maxPixels)return null;
   return Math.max(1,Math.min(maxFactor,maxSide/Math.max(width,height),Math.sqrt(maxPixels/(width*height))));
 }
+
+/** Check whether a canvas point falls inside a possibly rotated rectangle. */
+export function pointInRotatedRect(point:{x:number;y:number},rect:CanvasRect,rotationDegrees=0):boolean {
+  const cx=rect.x+rect.w/2;
+  const cy=rect.y+rect.h/2;
+  const dx=point.x-cx;
+  const dy=point.y-cy;
+  if(!rotationDegrees)return Math.abs(dx)<=rect.w/2&&Math.abs(dy)<=rect.h/2;
+  const rad=-rotationDegrees*Math.PI/180;
+  const cos=Math.cos(rad);
+  const sin=Math.sin(rad);
+  const localX=dx*cos-dy*sin;
+  const localY=dx*sin+dy*cos;
+  return Math.abs(localX)<=rect.w/2&&Math.abs(localY)<=rect.h/2;
+}
+
+/** Round a finite number to 2 decimal places and normalize -0 to 0. */
+export function roundToTwoDecimals(value:number):number {
+  const rounded=Math.round((value+Number.EPSILON)*100)/100;
+  return Object.is(rounded,-0)?0:rounded;
+}
+
+/** Parse a user-entered decimal string (accepting '.' or ',') within [min, max], rounded to 2 decimal places. */
+export function parseExactDecimal(raw:string,min:number,max:number):number|null {
+  const trimmed=raw.trim();
+  if(!trimmed)return null;
+  const value=Number(trimmed.replace(',','.'));
+  if(!Number.isFinite(value)||value<min||value>max)return null;
+  return roundToTwoDecimals(value);
+}
+
+/** Wrap a rotation angle into [-180, 180] with 2-decimal precision. */
+export function normalizeRotationDegrees(angle:number):number {
+  if(!Number.isFinite(angle))return 0;
+  const wrapped=(((angle+180)%360)+360)%360-180;
+  const rounded=roundToTwoDecimals(wrapped);
+  return rounded===-180&&angle>0?180:rounded;
+}
+
+

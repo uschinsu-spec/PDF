@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
-import { canvasRectToPdfBounds, clampCanvasRect, rasterRegionScaleFactor, rectsIntersect } from '../js/logic/pdf-region-geometry';
+import { canvasRectToPdfBounds, clampCanvasRect, normalizeRotationDegrees, parseExactDecimal, rasterRegionScaleFactor, rectsIntersect, roundToTwoDecimals } from '../js/logic/pdf-region-geometry';
 
 describe('PDF region geometry',()=>{
  it('rounds both selection edges before calculating the final dimensions',()=>{
@@ -32,6 +32,21 @@ describe('PDF region geometry',()=>{
  it('detects overlap for deciding when a raster appearance fallback is required',()=>{
   expect(rectsIntersect({x:0,y:0,w:10,h:10},{x:9,y:9,w:5,h:5})).toBe(true);
   expect(rectsIntersect({x:0,y:0,w:10,h:10},{x:10,y:0,w:5,h:5})).toBe(false);
+ });
+ it('parses and rounds exact 2-decimal values for size and rotation inputs',()=>{
+  expect(roundToTwoDecimals(-0)).toBe(0);
+  expect(Object.is(roundToTwoDecimals(-0),-0)).toBe(false);
+  expect(parseExactDecimal('102,346',10,400)).toBe(102.35);
+  expect(parseExactDecimal('-1.75',-180,180)).toBe(-1.75);
+  expect(parseExactDecimal('   ',10,400)).toBeNull();
+  expect(parseExactDecimal('401',10,400)).toBeNull();
+  expect(parseExactDecimal('-180.01',-180,180)).toBeNull();
+ });
+ it('normalizes 90-degree increments while preserving 2-decimal rotation precision',()=>{
+  expect(normalizeRotationDegrees(1.25+90)).toBe(91.25);
+  expect(normalizeRotationDegrees(120.35+90)).toBe(-149.65);
+  expect(normalizeRotationDegrees(90+90)).toBe(180);
+  expect(normalizeRotationDegrees(-90-90)).toBe(-180);
  });
  it('embeds a selected page area as a PDF Form XObject instead of a screenshot',async()=>{
   const sourceDoc=await PDFDocument.create();
