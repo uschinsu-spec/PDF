@@ -150,11 +150,12 @@ function buildRuns(
   contents: string,
   style: FreeTextSystemFontAnnotation | undefined
 ) {
+  const normalized = (contents ?? '').normalize('NFC');
   const size = style && style.fontSize > 0 ? style.fontSize : 12;
   return [
     {
-      text: contents,
-      family: needsFontEmbedding(contents) ? 'Noto Sans' : 'Helvetica',
+      text: normalized,
+      family: needsFontEmbedding(normalized) ? 'Noto Sans' : 'Helvetica',
       size,
       rgba: hexToRgba(style?.fontColor ?? '#000000'),
       bold: false,

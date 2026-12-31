@@ -13,8 +13,14 @@ window.addEventListener('unhandledrejection', (e) => {
     'UNHANDLED: ' +
     ((e.reason && (e.reason.stack || e.reason.message)) || e.reason);
 });
-import { PdfEngine, OBJ, sfntCovers } from './core.js';
-import { needsFontEmbedding } from '../utils/freetext-script';
+import {
+  PdfEngine,
+  OBJ,
+  sfntCovers,
+  normalizeFontFamilyName,
+  normalizeRunText,
+} from './core.js';
+import { loadEditCoreFallbackPack } from '../utils/font-loader.js';
 import { applyTagSurgery } from './tagsurgery.js';
 import { pageHasPatternFill, protectPatternArtwork } from './shadingsurgery.js';
 import {
@@ -4044,6 +4050,7 @@ function openEditor(spec, caret) {
   ed.addEventListener('compositionend', () => {
     if (!state.editing) return;
     state.editing.composing = false;
+    ed.querySelectorAll('span[data-src]').forEach(applySpanStyle);
     if (state.editing.locked) schedulePreview();
   });
   ed.addEventListener('dblclick', (e) => {
@@ -4113,6 +4120,7 @@ function openEditor(spec, caret) {
     drawOverlay();
   });
   if (spec.para) {
+    void preloadParagraphSystemFonts(spec.para);
     buildAtomicSnips(state.editing, spec.para);
     if (state.editing.snips?.size) {
       ed.querySelectorAll('[data-atomic="1"]').forEach(applyAtomicSpanStyle);
@@ -5708,7 +5716,7 @@ function applySpanStyle(s) {
 function parseEditor(ed, original) {
   const runs = [];
   const pushRun = (text, span) => {
-    if (text) text = text.replace(/[\r\u200B]/g, '');
+    if (text) text = normalizeRunText(text.replace(/[\r\u200B]/g, ''));
     if (!text) return;
     const st = spanStyle(span, original);
     const last = runs[runs.length - 1];
@@ -5876,13 +5884,9 @@ function endEdit(commit) {
         if (window.__sanctityProbe)
           (window.__sanctityWhy ||= []).push(runsDiffer.why);
         snapshotEdit('edit text', e.para);
-        const prevBottomEdit = e.para.box
-          ? e.para.box.top - e.para.box.h
-          : -1e30;
         const updated = P().commitParagraph(e.para.id, runs, e.para.format);
         if (updated) {
           replaceParagraph(e.para.id, updated);
-          cascadeParagraphGrowth(updated, prevBottomEdit);
           state.selection = { kind: 'para', para: updated };
           state.dirty = true;
           if (!e.para.sharesObjects && !e.para.unwrapsForms) {
@@ -6029,36 +6033,7 @@ function runsDiffer(a, b) {
   return false;
 }
 
-function cascadeParagraphGrowth(updated, prevBottom) {
-  if (!updated?.box || !(prevBottom > -1e29)) return;
-  const newBottom = updated.box.top - updated.box.h;
-  const delta = prevBottom - newBottom;
-  if (!(Math.abs(delta) > 0.5)) return;
-  const L = updated.box.x;
-  const R = updated.box.x + updated.box.w;
-  const span = Math.max(1, R - L);
-  const movers = [];
-  for (const q of state.paragraphs) {
-    if (!q || q.id === updated.id || !q.box) continue;
-    if (!q.editable || q.vertical || q.invisible) continue;
-    if (Math.abs((q.rotation || 0) - (updated.rotation || 0)) > 0.01) continue;
-    if (q.box.top > prevBottom + 0.5) continue;
-    const l = q.box.x;
-    const r = q.box.x + q.box.w;
-    const overlap = Math.min(R, r) - Math.max(L, l);
-    if (overlap < 0.35 * Math.min(span, Math.max(1, r - l))) continue;
-    movers.push(q);
-  }
-  for (const q of movers) {
-    if (P().moveParagraph(q.id, 0, -delta)) {
-      const moved = {
-        ...q,
-        box: { ...q.box, top: q.box.top - delta },
-      };
-      replaceParagraph(q.id, moved);
-    }
-  }
-}
+// Keep other text boxes fixed at their original coordinates when lines are added or removed.
 
 function refreshAfterMutation(dirtyRect) {
   if (P()._pageStale) {
@@ -6509,11 +6484,9 @@ function changeFormat(mutate) {
     ? runs
     : para.runs.map((r, i) => ({ ...r, rgba: r.rgba >>> 0, sourceIndex: i }));
   snapshotEdit('edit text', para);
-  const prevBottomFmt = para.box ? para.box.top - para.box.h : -1e30;
   const updated = P().commitParagraph(para.id, safe, fmt);
   if (updated) {
     replaceParagraph(updated.id, updated);
-    cascadeParagraphGrowth(updated, prevBottomFmt);
     state.selection = { kind: 'para', para: updated };
     if (state.editing) {
       state.editing.para = updated;
@@ -9376,9 +9349,8 @@ async function saveFile() {
       editing.para?.runs || []
     );
     const pendingText = pendingRuns.map((run) => run.text || '').join('');
-    const needsUnicodeFont = pendingRuns.some((run) => {
-      if (!Array.from(run.text || '').some((ch) => needsFontEmbedding(ch)))
-        return false;
+    const needsFallbackFont = pendingRuns.some((run) => {
+      if (!run.text || !/\S/u.test(run.text)) return false;
       if (!editing.para || !Number.isInteger(run.sourceIndex)) return true;
       try {
         const embedded = P().runFontData(editing.para.id, run.sourceIndex);
@@ -9387,13 +9359,14 @@ async function saveFile() {
         return true;
       }
     });
-    if (needsUnicodeFont) {
+    if (needsFallbackFont) {
       if (!localFontMeta.size && window.queryLocalFonts)
         await loadSystemFonts(true);
+      if (editing.para) await preloadParagraphSystemFonts(editing.para);
       const fallbackReady = await preloadVietnameseFallbackFont(pendingText);
       if (!fallbackReady) {
         toast(
-          'Không thể lưu an toàn ký tự Unicode mới: hãy cấp quyền truy cập font hệ thống trong Chrome/Edge hoặc chọn font có hỗ trợ tiếng Việt trước khi lưu.'
+          'Không thể tải font dự phòng hỗ trợ tiếng Việt và số: hãy kiểm tra kết nối mạng hoặc cấp quyền truy cập font hệ thống trước khi lưu.'
         );
         return;
       }
@@ -10282,49 +10255,103 @@ function preloadScriptFonts() {
 }
 
 const VIETNAMESE_FALLBACK_CANDIDATES = [
+  'Times New Roman',
   'Arial',
-  'Arial Unicode MS',
-  'Tahoma',
+  'Courier New',
   'Segoe UI',
   'Calibri',
-  'Times New Roman',
+  'Tahoma',
+  'Georgia',
   'Verdana',
+  'Arial Unicode MS',
   'Liberation Sans',
   'Noto Sans',
+  'Noto Serif',
   'Lato',
 ];
-const VIETNAMESE_COVERAGE_SAMPLE = Array.from(
-  'Tiếng Việt có dấu: ă â ê ô ơ ư đ ắ ằ ặ ễ ệ ộ ợ ứ ừ ự'
-)
-  .filter((ch) => needsFontEmbedding(ch))
-  .map((ch) => ch.codePointAt(0));
+const VIETNAMESE_COVERAGE_SAMPLE = [
+  ...new Set(
+    Array.from(
+      '0123456789 Tiếng Việt có dấu: ă â ê ô ơ ư đ ắ ằ ặ ễ ệ ộ ợ ứ ừ ự'
+    )
+      .filter((ch) => !/\s/u.test(ch))
+      .map((ch) => ch.codePointAt(0))
+  ),
+];
+
+function visibleCodepoints(text) {
+  return [
+    ...new Set(
+      Array.from(normalizeRunText(text || ''))
+        .filter(
+          (ch) =>
+            !/\s/u.test(ch) &&
+            ch !== '\u200B' &&
+            ch !== '\u2060' &&
+            ch !== '\u00AD' &&
+            ch !== '\uFFFC'
+        )
+        .map((ch) => ch.codePointAt(0))
+    ),
+  ];
+}
+
+async function preloadParagraphSystemFonts(para) {
+  if (!para?.runs?.length || !localFontMeta.size) return;
+  const targets = new Set();
+  for (const run of para.runs) {
+    const norm = normalizeFontFamilyName(run.family);
+    if (norm) targets.add(norm);
+  }
+  if (!targets.size) return;
+  const toLoad = [];
+  for (const family of localFontMeta.keys()) {
+    if (targets.has(normalizeFontFamilyName(family))) {
+      toLoad.push(ensureLocalFontBytes(family));
+    }
+  }
+  if (!toLoad.length) return;
+  await Promise.allSettled(toLoad);
+  if (state.editing?.para?.id === para.id && state.editing.locked) {
+    schedulePreview();
+  }
+}
 
 async function preloadVietnameseFallbackFont(text) {
   const cps =
-    text == null
-      ? VIETNAMESE_COVERAGE_SAMPLE
-      : [
-          ...new Set(
-            Array.from(text)
-              .filter((ch) => needsFontEmbedding(ch))
-              .map((ch) => ch.codePointAt(0))
-          ),
-        ];
+    text == null ? VIETNAMESE_COVERAGE_SAMPLE : visibleCodepoints(text);
   if (!cps.length) return true;
+
+  await loadEditCoreFallbackPack(PdfEngine.fallbackFonts).catch(() => false);
+
+  if (localFontMeta.size) {
+    const loadedClasses = new Set();
+    for (const family of VIETNAMESE_FALLBACK_CANDIDATES) {
+      if (!localFontMeta.has(family)) continue;
+      const cls = /times|georgia|serif/i.test(family)
+        ? 'serif'
+        : /courier|mono|consolas/i.test(family)
+          ? 'mono'
+          : 'sans';
+      if (loadedClasses.has(cls)) continue;
+      await ensureLocalFontBytes(family);
+      let matchedAnyStyle = false;
+      for (const [key, bytes] of PdfEngine.localFonts) {
+        if (key !== family && !key.startsWith(family + '|')) continue;
+        if (!sfntCovers(bytes, cps)) continue;
+        PdfEngine.fallbackFonts.set(key, bytes);
+        matchedAnyStyle = true;
+      }
+      if (matchedAnyStyle) loadedClasses.add(cls);
+      if (loadedClasses.size >= 3) break;
+    }
+  }
 
   for (const bytes of PdfEngine.fallbackFonts.values()) {
     if (sfntCovers(bytes, cps)) return true;
   }
-
-  for (const family of VIETNAMESE_FALLBACK_CANDIDATES) {
-    if (!localFontMeta.has(family)) continue;
-    await ensureLocalFontBytes(family);
-    for (const [key, bytes] of PdfEngine.localFonts) {
-      if (key !== family && !key.startsWith(family + '|')) continue;
-      if (!sfntCovers(bytes, cps)) continue;
-      PdfEngine.fallbackFonts.set(key, bytes);
-      return true;
-    }
+  for (const bytes of PdfEngine.localFonts.values()) {
+    if (sfntCovers(bytes, cps)) return true;
   }
   return false;
 }

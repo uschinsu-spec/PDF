@@ -155,6 +155,79 @@ export function hasFallbackFonts(
   return [...langs].every((lang) => loaded.has(fallbackFontFamily(lang)));
 }
 
+export async function getFontForFamily(
+  fontFamily: string
+): Promise<ArrayBuffer> {
+  if (fontCache.has(fontFamily)) {
+    return fontCache.get(fontFamily)!;
+  }
+  const cachedFont = await getCachedFontFromDB(fontFamily);
+  if (cachedFont) {
+    fontCache.set(fontFamily, cachedFont);
+    return cachedFont;
+  }
+
+  const fontUrl = resolveFontUrl(fontFamily);
+  const fontResponse = await fetch(fontUrl);
+  if (!fontResponse.ok) {
+    throw new Error(`Failed to fetch font file: ${fontResponse.statusText}`);
+  }
+  const fontBuffer = await fontResponse.arrayBuffer();
+  fontCache.set(fontFamily, fontBuffer);
+  await saveFontToDB(fontFamily, fontBuffer);
+  return fontBuffer;
+}
+
+export const EDITCORE_FALLBACK_PACK: ReadonlyArray<readonly [string, string?]> =
+  [
+    ['Noto Sans|00', 'Noto Sans'],
+    ['Noto Sans|10'],
+    ['Noto Sans|01'],
+    ['Noto Sans|11'],
+    ['Noto Serif|00', 'Noto Serif'],
+    ['Noto Serif|10'],
+    ['Noto Serif|01'],
+    ['Noto Serif|11'],
+    ['Noto Sans Mono|00', 'Noto Sans Mono'],
+  ];
+
+const styledFallbackLoads = new Map<string, Promise<boolean>>();
+
+/**
+ * Load the self-hosted styled Noto Sans / Serif / Mono pack into PdfEngine.fallbackFonts.
+ * Resolves true once at least the base Vietnamese-capable font is available.
+ */
+export async function loadEditCoreFallbackPack(
+  into: Map<string, Uint8Array>
+): Promise<boolean> {
+  const results = await Promise.all(
+    EDITCORE_FALLBACK_PACK.map(([key, alias]) => {
+      if (into.has(key)) {
+        if (alias && !into.has(alias)) into.set(alias, into.get(key)!);
+        return Promise.resolve(true);
+      }
+      let load = styledFallbackLoads.get(key);
+      if (!load) {
+        load = getFontForFamily(key)
+          .then((buffer) => {
+            const bytes = new Uint8Array(buffer);
+            into.set(key, bytes);
+            if (alias) into.set(alias, bytes);
+            return true;
+          })
+          .catch((error: unknown) => {
+            styledFallbackLoads.delete(key);
+            console.warn(`Styled fallback font unavailable for ${key}`, error);
+            return false;
+          });
+        styledFallbackLoads.set(key, load);
+      }
+      return load;
+    })
+  );
+  return results.some(Boolean);
+}
+
 export async function loadFallbackFonts(
   into: Map<string, Uint8Array>,
   langs: Iterable<string>

@@ -93,18 +93,33 @@ for (const code of ['vie','eng']) {
   fs.writeFileSync(target, gzipSync(buf));
 }
 
-// Embed Noto Sans for OCR text layers (Vietnamese + English) to avoid CDN font requests.
+// Embed Noto Sans, Noto Serif (Regular/Bold/Italic/BoldItalic), and Noto Sans Mono
+// for OCR text layers and Edit PDF Text (Vietnamese + numbers) without CDN requests.
 const fonts = path.join(ocr, 'fonts');
 fs.mkdirSync(fonts, { recursive: true });
-const noto = path.join(fonts, 'NotoSans-Regular.ttf');
-if (!fs.existsSync(noto) || fs.statSync(noto).size < 100000) {
-  const url = 'https://raw.githubusercontent.com/googlefonts/noto-fonts/ffebf8c1ee449e544955a7e813c54f9b73848eac/hinted/ttf/NotoSans/NotoSans-Regular.ttf';
-  console.log('[setup] Downloading Noto Sans during BUILD only...');
+const NOTO_COMMIT = 'ffebf8c1ee449e544955a7e813c54f9b73848eac';
+const NOTO_BASE = `https://raw.githubusercontent.com/googlefonts/noto-fonts/${NOTO_COMMIT}/hinted/ttf`;
+const BUNDLED_FONTS = [
+  ['NotoSans-Regular.ttf', 'NotoSans/NotoSans-Regular.ttf'],
+  ['NotoSans-Bold.ttf', 'NotoSans/NotoSans-Bold.ttf'],
+  ['NotoSans-Italic.ttf', 'NotoSans/NotoSans-Italic.ttf'],
+  ['NotoSans-BoldItalic.ttf', 'NotoSans/NotoSans-BoldItalic.ttf'],
+  ['NotoSerif-Regular.ttf', 'NotoSerif/NotoSerif-Regular.ttf'],
+  ['NotoSerif-Bold.ttf', 'NotoSerif/NotoSerif-Bold.ttf'],
+  ['NotoSerif-Italic.ttf', 'NotoSerif/NotoSerif-Italic.ttf'],
+  ['NotoSerif-BoldItalic.ttf', 'NotoSerif/NotoSerif-BoldItalic.ttf'],
+  ['NotoSansMono-Regular.ttf', 'NotoSansMono/NotoSansMono-Regular.ttf'],
+];
+for (const [fileName, repoPath] of BUNDLED_FONTS) {
+  const target = path.join(fonts, fileName);
+  if (fs.existsSync(target) && fs.statSync(target).size >= 100000) continue;
+  const url = `${NOTO_BASE}/${repoPath}`;
+  console.log('[setup] Downloading ' + fileName + ' during BUILD only...');
   const response = await fetch(url);
-  if (!response.ok) throw new Error('Noto Sans download failed: HTTP ' + response.status);
+  if (!response.ok) throw new Error(fileName + ' download failed: HTTP ' + response.status);
   const buf = Buffer.from(await response.arrayBuffer());
-  if (buf.length < 100000) throw new Error('Noto Sans font suspiciously small');
-  fs.writeFileSync(noto, buf);
+  if (buf.length < 100000) throw new Error(fileName + ' suspiciously small');
+  fs.writeFileSync(target, buf);
 }
 
 // Refuse user-configured remote WASM overrides, including stale localStorage values.

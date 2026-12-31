@@ -39,7 +39,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Run Edit Text regression tests
-        run: npm run test:run -- src/tests/editcore-smoke.test.ts
+        run: npm run test:run -- src/tests/editcore-smoke.test.ts src/tests/editcore-vietnamese-numbers.test.ts src/tests/editcore-fonts.test.ts src/tests/font-loader.test.ts
       - name: Type-check application
         run: npx tsc
       - name: Build production bundle

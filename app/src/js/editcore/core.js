@@ -6,7 +6,6 @@ const devBust = '';
 
 import { applyType3LeftoverSurgery } from './type3surgery.js';
 import { probePdfBytes } from './shadingsurgery.js';
-import { needsFontEmbedding } from '../utils/freetext-script';
 
 const RUN_SIZE = 60;
 const FMT_SIZE = 36;
@@ -335,6 +334,99 @@ export function scriptFallbackFamilies(cps) {
   return out;
 }
 
+export function normalizeFontFamilyName(name) {
+  return String(name || '')
+    .replace(/^[A-Z]{6}\+/, '')
+    .replace(/ (serif|mono|sans)$/i, '')
+    .replace(
+      /(?:[-,_\s]*(?:ps|mt|std|pro|lt|bt|regular|normal|book|medium|semibold|demibold|extrabold|ultrabold|bold|black|heavy|light|thin|italic|oblique|slanted|condensed|narrow|extended))+$/gi,
+      ''
+    )
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '');
+}
+
+export function classifyFontKind(rawFamily) {
+  const raw = String(rawFamily || '').trim();
+  if (/ mono$/i.test(raw)) return 'mono';
+  if (/ serif$/i.test(raw)) return 'serif';
+  const lower = raw.toLowerCase();
+  if (
+    lower.includes('courier') ||
+    lower.includes('mono') ||
+    lower.includes('consolas') ||
+    lower.includes('menlo') ||
+    lower.includes('monaco') ||
+    lower.includes('inconsolata') ||
+    lower.includes('fixed')
+  ) {
+    return 'mono';
+  }
+  if (
+    lower.includes('serif') ||
+    lower.includes('times') ||
+    lower.includes('georgia') ||
+    lower.includes('garamond') ||
+    lower.includes('cambria') ||
+    lower.includes('minion') ||
+    lower.includes('palatino') ||
+    lower.includes('baskerville') ||
+    lower.includes('bookman') ||
+    lower.includes('charter') ||
+    lower.includes('didot') ||
+    lower.includes('merriweather') ||
+    lower.includes('vntime') ||
+    lower.includes('.vntime') ||
+    lower.includes('vni-times')
+  ) {
+    return 'serif';
+  }
+  return 'sans';
+}
+
+export function normalizeRunText(text) {
+  if (typeof text !== 'string' || !text) return text || '';
+  return text.normalize('NFC');
+}
+
+const STYLE_PRIORITY = {
+  '00': ['00', '', '10', '01', '11'],
+  '10': ['10', '11', '00', ''],
+  '01': ['01', '11', '00', ''],
+  '11': ['11', '10', '01', '00', ''],
+};
+
+const KIND_FAMILIES = {
+  serif: [
+    'Times New Roman',
+    'Noto Serif',
+    'Georgia',
+    'Liberation Serif',
+    'DejaVu Serif',
+    'Noto Sans',
+    'Arial',
+  ],
+  mono: [
+    'Courier New',
+    'Noto Sans Mono',
+    'Consolas',
+    'Liberation Mono',
+    'DejaVu Sans Mono',
+    'Noto Sans',
+    'Arial',
+  ],
+  sans: [
+    'Arial',
+    'Segoe UI',
+    'Calibri',
+    'Tahoma',
+    'Noto Sans',
+    'Liberation Sans',
+    'DejaVu Sans',
+    'Noto Serif',
+  ],
+};
+
 const PAGE_CACHE_MAX = 6;
 
 export class PdfEngine {
@@ -356,56 +448,92 @@ export class PdfEngine {
 
   _makeProvider() {
     const M = this.M;
-    const norm = (s) =>
-      s
-        .toLowerCase()
-        .replace(/[^a-z0-9]+/g, '')
-        .replace(/(psmt|mt|ps)$/, '');
-    const normLookup = (fam, styleKey, want) => {
-      const target = norm(fam);
+    const covers = (b, want) =>
+      Boolean(b && b.length && (!want.length || sfntCovers(b, want)));
+    const lookupInMap = (map, famName, styleOrder, want) => {
+      for (const st of styleOrder) {
+        const key = st ? famName + '|' + st : famName;
+        const b = map.get(key);
+        if (covers(b, want)) return b;
+      }
+      return null;
+    };
+    const normLookup = (map, fam, styleOrder, want) => {
+      const target = normalizeFontFamilyName(fam);
       if (!target) return null;
-      let anyStyle = null;
-      for (const [k, b] of PdfEngine.localFonts) {
-        if (!b || !b.length) continue;
+      let best = null;
+      let bestRank = Infinity;
+      for (const [k, b] of map) {
+        if (!covers(b, want)) continue;
         const bar = k.indexOf('|');
         const kf = bar < 0 ? k : k.slice(0, bar);
-        if (norm(kf) !== target) continue;
-        if (want.length && !sfntCovers(b, want)) continue;
+        if (normalizeFontFamilyName(kf) !== target) continue;
         const ks = bar < 0 ? '' : k.slice(bar + 1);
-        if (ks === styleKey) return b;
-        if (!anyStyle) anyStyle = b;
+        const rank = styleOrder.indexOf(ks);
+        const score = rank >= 0 ? rank : styleOrder.length;
+        if (score < bestRank) {
+          bestRank = score;
+          best = b;
+          if (score === 0) return best;
+        }
       }
-      return anyStyle;
+      return best;
     };
     return M.addFunction(
       (ctx, familyPtr, bold, italic, cps, n, outData, outSize) => {
-        let fam = M.UTF8ToString(familyPtr);
-        fam = fam.replace(/ (serif|mono)$/, '');
+        const rawFam = M.UTF8ToString(familyPtr);
+        const kind = classifyFontKind(rawFam);
+        const fam = rawFam.replace(/ (serif|mono|sans)$/i, '');
         const want = [];
         for (let i = 0; i < n; i++) want.push(M.HEAPU32[(cps >> 2) + i]);
         const styleKey = (bold ? 1 : 0) + '' + (italic ? 1 : 0);
-        const sk = '|' + styleKey;
+        const styleOrder = STYLE_PRIORITY[styleKey] || STYLE_PRIORITY['00'];
         const names = [fam, ...scriptFallbackFamilies(want)];
         let bytes = null;
         for (const nm of names) {
-          for (const k of [nm + sk, nm]) {
-            const b = PdfEngine.localFonts.get(k);
-            if (b && b.length && (!want.length || sfntCovers(b, want))) {
-              bytes = b;
+          bytes = lookupInMap(PdfEngine.localFonts, nm, styleOrder, want);
+          if (bytes) break;
+        }
+        if (!bytes) {
+          bytes = normLookup(PdfEngine.localFonts, fam, styleOrder, want);
+        }
+        if (!bytes) {
+          const kindOrder = KIND_FAMILIES[kind] || KIND_FAMILIES.sans;
+          // Prefer exact-style system font in the same typographic class first.
+          for (const candidate of kindOrder) {
+            const exact = PdfEngine.localFonts.get(candidate + '|' + styleKey);
+            if (covers(exact, want)) {
+              bytes = exact;
               break;
             }
           }
-          if (bytes) break;
-        }
-        if (!bytes) bytes = normLookup(fam, styleKey, want);
-        if (
-          !bytes &&
-          want.some((cp) => needsFontEmbedding(String.fromCodePoint(cp)))
-        ) {
-          for (const b of PdfEngine.fallbackFonts.values()) {
-            if (b && b.length && sfntCovers(b, want)) {
-              bytes = b;
-              break;
+          // Then prefer bundled/registered fallback fonts matching family class and style.
+          if (!bytes) {
+            for (const candidate of kindOrder) {
+              bytes = lookupInMap(
+                PdfEngine.fallbackFonts,
+                candidate,
+                styleOrder,
+                want
+              );
+              if (bytes) break;
+            }
+          }
+          // Finally accept any registered fallback font covering all requested codepoints
+          // (including digits, Latin-1 Vietnamese, and non-Latin scripts), preferring matching style.
+          if (!bytes) {
+            let bestRank = Infinity;
+            for (const [k, b] of PdfEngine.fallbackFonts) {
+              if (!covers(b, want)) continue;
+              const bar = k.indexOf('|');
+              const ks = bar < 0 ? '' : k.slice(bar + 1);
+              const rank = styleOrder.indexOf(ks);
+              const score = rank >= 0 ? rank : styleOrder.length;
+              if (score < bestRank) {
+                bestRank = score;
+                bytes = b;
+                if (score === 0) break;
+              }
             }
           }
         }
@@ -844,7 +972,7 @@ export class PdfEngine {
     const strs = [];
     runs.forEach((r, i) => {
       const b = arr + i * RUN_SIZE;
-      const tp = this._allocStr(r.text);
+      const tp = this._allocStr(normalizeRunText(r.text));
       const fp = this._allocStr(r.family || '');
       strs.push(tp, fp);
       M.HEAPU32[(b + 0) >> 2] = tp;

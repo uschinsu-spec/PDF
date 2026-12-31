@@ -6,6 +6,7 @@ import { batchDecryptIfNeeded } from '../utils/password-prompt.js';
 import {
   fallbackFontLanguages,
   hasFallbackFonts,
+  loadEditCoreFallbackPack,
   loadFallbackFonts,
 } from '../utils/font-loader.js';
 import { setupFormatDock, setupFindSheet } from './edit-pdf-text-dock';
@@ -491,11 +492,17 @@ function setupFallbackFonts(
     }
   };
 
-  void loadFallbackFonts(fonts, ['eng']);
+  const initialPackReady = loadEditCoreFallbackPack(fonts);
 
   document.addEventListener(
     'beforeinput',
     (e) => track(e.data ?? e.dataTransfer?.getData('text/plain')),
+    true
+  );
+
+  document.addEventListener(
+    'compositionend',
+    (e) => track((e as CompositionEvent).data),
     true
   );
 
@@ -576,7 +583,11 @@ function setupFallbackFonts(
     },
     true
   );
+
+  return initialPackReady;
 }
+
+let fallbackPackReady: Promise<boolean> | null = null;
 
 async function launchEditor(file: File) {
   if (launching) return;
@@ -596,7 +607,7 @@ async function launchEditor(file: File) {
         (await import('../editcore/core.js')) as unknown as {
           PdfEngine: { fallbackFonts: Map<string, Uint8Array> };
         };
-      setupFallbackFonts(appModule, PdfEngine.fallbackFonts);
+      fallbackPackReady = setupFallbackFonts(appModule, PdfEngine.fallbackFonts);
       appModule.setOnSaved((kb) => {
         showAlert(
           t('common.success'),
@@ -613,7 +624,10 @@ async function launchEditor(file: File) {
       setupZoomMenu();
       setupBarCollapse();
     }
-    const engineOk = await appModule.engineReady;
+    const [engineOk] = await Promise.all([
+      appModule.engineReady,
+      fallbackPackReady?.catch(() => false) ?? Promise.resolve(false),
+    ]);
     if (!engineOk) {
       throw new Error('WASM engine failed to initialize');
     }
